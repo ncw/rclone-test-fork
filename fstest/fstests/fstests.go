@@ -19,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -3320,6 +3321,63 @@ func Run(t *testing.T, opt *Opt) {
 		_ = operations.Purge(ctx, f, "")
 	}
 
+	// Check a backend which has been used and dropped can be garbage
+	// collected, and leaves no goroutines behind. Anything a backend
+	// starts which still refers to it when it is idle, such as a
+	// goroutine, timer or global registration, keeps it alive.
+	t.Run("FsIsGarbageCollected", func(t *testing.T) {
+		skipIfNotOk(t)
+		name := subRemoteName
+		// Connection pools refer to the backend until their idle
+		// timeout, so shorten it
+		if fsInfo.Options.Get("idle_timeout") != nil {
+			parsed, err := fspath.Parse(subRemoteName)
+			require.NoError(t, err)
+			if parsed.ConfigString != "" {
+				name = parsed.ConfigString + ",idle_timeout=1s:" + parsed.Path
+			}
+		}
+		before := rcloneGoroutines()
+		collected := make(chan struct{})
+		func() {
+			f, err := fs.NewFs(ctx, name)
+			require.NoError(t, err)
+			ptr := reflect.ValueOf(f)
+			if ptr.Kind() != reflect.Pointer {
+				t.Skipf("can't check a backend of non pointer type %T", f)
+			}
+			// Use the backend, including an upload, so it starts
+			// whatever it runs in the background
+			file := fstest.Item{ModTime: fstest.Time("2001-02-03T04:05:06.499999999Z"), Path: "collected.txt"}
+			obj := PutTestContents(ctx, t, f, &file, random.String(100), true)
+			require.NoError(t, obj.Remove(ctx))
+			_ = f.Rmdir(ctx, "") // in case the upload made it
+			runtime.AddCleanup((*byte)(ptr.UnsafePointer()), func(c chan struct{}) { close(c) }, collected)
+		}()
+		timeout := time.After(60 * time.Second)
+	wait:
+		for {
+			runtime.GC()
+			select {
+			case <-collected:
+				break wait
+			case <-timeout:
+				t.Fatalf("backend not garbage collected 60s after use: something it started still refers to it. Goroutines started:\n%s", strings.Join(newGoroutines(before, rcloneGoroutines()), "\n\n"))
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		// Give any goroutines stopped by cleanups time to exit
+		var leaked []string
+		for range 50 {
+			leaked = newGoroutines(before, rcloneGoroutines())
+			if len(leaked) == 0 {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		assert.Empty(t, leaked, "goroutines left running after the backend was garbage collected")
+	})
+
 	t.Run("FsShutdown", func(t *testing.T) {
 		do := f.Features().Shutdown
 		if do == nil {
@@ -3336,4 +3394,46 @@ func Run(t *testing.T, opt *Opt) {
 		err := os.Remove(remoteName)
 		require.NoError(t, err)
 	}
+}
+
+// rcloneGoroutines returns the stacks of the running goroutines with
+// rclone code in them, keyed by goroutine ID. It leaves out the tests,
+// connections kept alive by the http transports, which fshttp shares
+// between backends, and the atexit signal handler, which runs once for
+// the whole process.
+func rcloneGoroutines() map[string]string {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	goroutines := map[string]string{}
+	for stack := range strings.SplitSeq(string(buf), "\n\n") {
+		if !strings.Contains(stack, "github.com/rclone/rclone/") ||
+			strings.Contains(stack, "github.com/rclone/rclone/fstest") ||
+			strings.Contains(stack, "net/http.(*persistConn)") ||
+			strings.Contains(stack, "net/http/internal/http2.") ||
+			strings.Contains(stack, "golang.org/x/net/http2.") ||
+			strings.Contains(stack, "github.com/rclone/rclone/lib/atexit.Register") {
+			continue
+		}
+		id, _, _ := strings.Cut(stack, " [")
+		goroutines[id] = stack
+	}
+	return goroutines
+}
+
+// newGoroutines returns the stacks of the goroutines in after which
+// aren't in before
+func newGoroutines(before, after map[string]string) (stacks []string) {
+	for id, stack := range after {
+		if _, found := before[id]; !found {
+			stacks = append(stacks, stack)
+		}
+	}
+	return stacks
 }
